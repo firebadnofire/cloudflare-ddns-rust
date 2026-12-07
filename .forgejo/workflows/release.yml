@@ -1,0 +1,85 @@
+name: Publish signed releases
+
+on:
+  push:
+    tags: ['v*', 'V*']
+
+concurrency:
+  group: release-${{ forgejo.ref }}
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    outputs:
+      reuse: ${{ steps.inspect.outputs.reuse }}
+    steps:
+      - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: inspect
+        run: python3 .forgejo/scripts/release.py inspect
+
+  build:
+    needs: inspect
+    if: needs.inspect.outputs.reuse == 'false'
+    strategy:
+      matrix:
+        include:
+          - {runner: ubuntu-latest, os: Linux, machine: x86_64, target: x86_64-unknown-linux-gnu, asset: linux-x86_64}
+          - {runner: arm-ubuntu-22.04, os: Linux, machine: aarch64, target: aarch64-unknown-linux-gnu, asset: linux-aarch64}
+          - {runner: mac-mini, os: Darwin, machine: arm64, target: aarch64-apple-darwin, asset: macos-aarch64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check runner OS and architecture
+        shell: bash
+        env:
+          EXPECTED_OS: ${{ matrix.os }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          actual_os=$(uname -s)
+          actual_machine=$(uname -m)
+          if [[ "$actual_os/$actual_machine" != "$EXPECTED_OS/$EXPECTED_MACHINE" ]]; then
+            echo "Expected $EXPECTED_OS/$EXPECTED_MACHINE, got $actual_os/$actual_machine" >&2
+            exit 1
+          fi
+      - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: bash .forgejo/scripts/build-release.sh
+      - uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # Forgejo v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  publish:
+    needs: [inspect, build]
+    if: ${{ !cancelled() && needs.inspect.result == 'success' && (needs.build.result == 'success' || needs.inspect.outputs.reuse == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: inspect
+        run: python3 .forgejo/scripts/release.py inspect
+      - if: steps.inspect.outputs.reuse == 'false'
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # Forgejo v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify, sign and publish
+        env:
+          CI_KEY_B64: ${{ secrets.CI_KEY_B64 }}
+          CI_KEY_PASSPHRASE: ${{ secrets.CI_KEY_PASSPHRASE }}
+          GH_KEY: ${{ secrets.GH_KEY }}
+        run: python3 .forgejo/scripts/release.py publish
