@@ -68,7 +68,8 @@ class Forge:
         except HTTPError as exc:
             if missing and exc.code == 404:
                 return None
-            raise ReleaseError(f"{self.platform} {method} returned HTTP {exc.code}") from None
+            route = urlsplit(url).path
+            raise ReleaseError(f"{self.platform} {method} {route} returned HTTP {exc.code}") from None
 
     def write(self, url, method, payload):
         return self.request(url, method, json.dumps(payload).encode(), "application/json")
