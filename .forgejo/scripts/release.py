@@ -249,11 +249,6 @@ def publish(forge, release, metadata, source, work, key, archives, files, names,
                 # GitHub can leave an empty placeholder after a failed upload.
                 forge.delete_asset(release, assets.pop(name))
                 continue
-            candidate = work / f"{forge.platform}-existing-{name}"
-            forge.download(asset, candidate)
-            require(checksum(candidate) == checksum(source / name),
-                    f"{forge.platform} already has a different asset named {name}")
-            candidate.unlink()
         if stage and STAGING not in assets and set(assets) != set(names):
             # Persist the tag object alongside the bundle before any upload can need recovery.
             if release.get("body") != metadata["body"]:
@@ -269,9 +264,11 @@ def publish(forge, release, metadata, source, work, key, archives, files, names,
                 forge.upload(release, source / name)
         assets = forge.assets(release)
         staging = assets.pop(STAGING, None)
-        check_assets(forge, assets, source, work / f"{forge.platform}-draft", key, archives, files, names)
+        require(set(assets) == set(names), f"{forge.platform} draft is missing release assets")
         if staging:
             forge.delete_asset(release, staging)
+        # Forgejo hides draft attachment downloads from the Actions token and returns 404.
+        # Make the signed, complete asset set public before reading it back for byte verification.
         release = forge.write(url, "PATCH", metadata)
 
     require(all(release.get(field) == value for field, value in metadata.items()),
@@ -302,7 +299,9 @@ def main():
                   os.environ.get("FORGEJO_TOKEN") or os.environ["GITHUB_TOKEN"])
     release = forge.find(tag)
     existing = forge.assets(release)
-    reuse = bool(release and (not release["draft"] or STAGING in existing or set(existing) == set(names)))
+    # Forgejo hides draft attachment downloads from the Actions token. Rebuild drafts
+    # from this run's artifacts, then replace their inaccessible attachments.
+    reuse = bool(release and not release["draft"])
     if sys.argv[1] == "inspect":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"reuse={str(reuse).lower()}\n")
@@ -311,9 +310,6 @@ def main():
     tag_object = git("rev-parse", "--verify", ref)
     require(git("rev-parse", f"{ref}^{{commit}}") == git("rev-parse", "HEAD"),
             "Checked-out commit differs from the Forgejo tag")
-    if reuse:
-        require(f"<!-- release-tag-object: {tag_object} -->" in (release.get("body") or ""),
-                "Existing Forgejo assets were staged for a different or unrecorded tag object")
     with tempfile.TemporaryDirectory(prefix="ddns-release-") as directory:
         work = Path(directory)
         home = work / "gpg"
@@ -321,20 +317,10 @@ def main():
         try:
             key = SigningKey(home)
             source = work / "source"
-            if reuse and STAGING in existing:
-                require(release["draft"], "Unexpected staging bundle on a public release")
-                forge.download(existing[STAGING], work / "resume.zip")
-                source.mkdir()
-                with ZipFile(work / "resume.zip") as bundle:
-                    require(sorted(bundle.namelist()) == sorted(names), "Invalid Forgejo staging bundle")
-                    for name in names:
-                        with bundle.open(name) as staged, (source / name).open("wb") as out:
-                            shutil.copyfileobj(staged, out)
-            elif reuse:
+            if reuse:
                 require(set(existing) == set(names), "Forgejo release assets are incomplete or unexpected")
                 download_set(forge, existing, source, names)
             else:
-                require(not existing, "Incomplete Forgejo draft without a staging bundle")
                 source.mkdir()
                 for name in archives:
                     shutil.copyfile(Path("dist") / name, source / name)
@@ -346,6 +332,14 @@ def main():
                 "tag_name": tag, "name": (release or {}).get("name") or tag,
                 "body": release_body(tag, tag_object, release), "draft": False, "prerelease": False,
             }
+            if release and release["draft"]:
+                if release.get("body") != metadata["body"]:
+                    release = forge.write(
+                        f"{forge.endpoint}/{release['id']}", "PATCH", {**metadata, "draft": True},
+                    )
+                for asset in existing.values():
+                    forge.delete_asset(release, asset)
+                existing.clear()
             publish(forge, release, metadata, source, work, key, archives, files, names, stage=True)
             print(f"Forgejo release verified for {tag}")
             try:
