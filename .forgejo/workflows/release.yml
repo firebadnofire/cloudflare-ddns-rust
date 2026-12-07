@@ -14,6 +14,71 @@ jobs:
     outputs:
       reuse: ${{ steps.inspect.outputs.reuse }}
     steps:
+      - name: Prepare runner tools
+        shell: bash
+        run: &prepare-runner |
+          set -euo pipefail
+          os=$(uname -s)
+          arch=$(uname -m)
+          if [[ "$os" == Linux ]]; then
+            packages=()
+            tools=(curl git python3 gpg gpgconf)
+            if [[ "${BUILD_TOOLS:-}" == true ]]; then
+              tools+=(file readelf cc pkg-config)
+              if ! command -v pkg-config >/dev/null || ! pkg-config --exists openssl; then
+                packages+=(libssl-dev)
+              fi
+            fi
+            for tool in "${tools[@]}"; do
+              if ! command -v "$tool" >/dev/null; then
+                case "$tool" in
+                  gpg|gpgconf) packages+=(gnupg) ;;
+                  readelf) packages+=(binutils) ;;
+                  cc) packages+=(build-essential) ;;
+                  curl) packages+=(curl ca-certificates) ;;
+                  *) packages+=("$tool") ;;
+                esac
+              fi
+            done
+            if (( ${#packages[@]} )); then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(sudo -n); fi
+              "${elevate[@]}" apt-get update
+              "${elevate[@]}" apt-get install -y --no-install-recommends "${packages[@]}"
+            fi
+          fi
+
+          if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)'; then
+            node --version
+            exit 0
+          fi
+
+          # Forgejo invokes JavaScript actions with node from the job PATH.
+          version=v22.23.5
+          case "$os/$arch" in
+            Linux/x86_64)
+              platform=linux-x64
+              checksum=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1 ;;
+            Linux/aarch64)
+              platform=linux-arm64
+              checksum=8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3 ;;
+            Darwin/arm64)
+              platform=darwin-arm64
+              checksum=e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d ;;
+            *) echo "Unsupported Node.js platform: $os/$arch" >&2; exit 1 ;;
+          esac
+          stage=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-node.XXXXXXXX")
+          archive="node-$version-$platform.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "https://nodejs.org/dist/$version/$archive" -o "$stage/$archive"
+          if [[ "$os" == Linux ]]; then
+            (cd "$stage" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -)
+          else
+            (cd "$stage" && printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -)
+          fi
+          tar -xzf "$stage/$archive" -C "$stage" --strip-components=2 "node-$version-$platform/bin/node"
+          rm "$stage/$archive"
+          "$stage/node" --version
+          printf '%s\n' "$stage" >> "$GITHUB_PATH"
       - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -43,6 +108,11 @@ jobs:
             echo "Expected $EXPECTED_OS/$EXPECTED_MACHINE, got $actual_os/$actual_machine" >&2
             exit 1
           fi
+      - name: Prepare runner tools
+        shell: bash
+        env:
+          BUILD_TOOLS: 'true'
+        run: *prepare-runner
       - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -66,6 +136,9 @@ jobs:
     if: ${{ !cancelled() && needs.inspect.result == 'success' && (needs.build.result == 'success' || needs.inspect.outputs.reuse == 'true') }}
     runs-on: ubuntu-latest
     steps:
+      - name: Prepare runner tools
+        shell: bash
+        run: *prepare-runner
       - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
