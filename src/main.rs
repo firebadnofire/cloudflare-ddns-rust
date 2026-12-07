@@ -258,11 +258,11 @@ fn url_encode(s: &str) -> String {
 fn chrono_like_now() -> String {
     // Minimal, to avoid pulling chrono: YYYY-MM-DD HH:MM:SS localtime
     use std::time::{SystemTime, UNIX_EPOCH};
-    use std::fmt::Write as _;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     // This is a naive localtime formatter using libc where available; fall back to UTC if not.
     #[cfg(unix)]
     {
+        use std::fmt::Write as _;
         use libc::{localtime_r, time_t};
         use std::mem::MaybeUninit;
         let secs = now.as_secs() as time_t;
