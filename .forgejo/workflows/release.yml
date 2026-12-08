@@ -3,9 +3,18 @@ name: Publish signed releases
 on:
   push:
     tags: ['v*', 'V*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Already published Forgejo tag to mirror
+        required: true
+        type: string
+
+env:
+  RECOVERY_TAG: ${{ inputs.tag }}
 
 concurrency:
-  group: release-${{ forgejo.ref }}
+  group: release-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || forgejo.ref }}
   cancel-in-progress: false
 
 jobs:

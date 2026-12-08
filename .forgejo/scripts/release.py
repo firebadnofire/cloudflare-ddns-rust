@@ -150,7 +150,7 @@ def mirror_tag(ref, original, token):
     current = git("ls-remote", "--refs", url, ref, env=env)
     require(current in ("", expected), "GitHub contains a conflicting tag object")
     if not current:
-        git("push", url, f"{ref}:{ref}", env=env)
+        git("push", url, f"{original}:{ref}", env=env)
     require(git("ls-remote", "--refs", url, ref, env=env) == expected,
             "GitHub tag object verification failed")
 
@@ -282,8 +282,10 @@ def asset_tag(tag):
 
 
 def main():
-    ref = os.environ["GITHUB_REF"]
+    recovery_tag = os.environ.get("RECOVERY_TAG")
+    ref = f"refs/tags/{recovery_tag}" if recovery_tag else os.environ["GITHUB_REF"]
     require(ref.startswith("refs/tags/"), "Release workflows require a tag")
+    git("check-ref-format", ref)
     tag = ref.removeprefix("refs/tags/")
     require(tag.startswith(("v", "V")), "Expected a v* or V* tag")
     if sys.argv[1] == "asset-tag":
@@ -302,14 +304,23 @@ def main():
     # Forgejo hides draft attachment downloads from the Actions token. Rebuild drafts
     # from this run's artifacts, then replace their inaccessible attachments.
     reuse = bool(release and not release["draft"])
+    require(not recovery_tag or reuse, "Mirror recovery requires an already public Forgejo release")
     if sys.argv[1] == "inspect":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"reuse={str(reuse).lower()}\n")
         return
 
+    # Checkout can install a lightweight local ref from the event's commit SHA.
+    git("fetch", "--no-tags", "origin", f"+{ref}:{ref}")
     tag_object = git("rev-parse", "--verify", ref)
-    require(git("rev-parse", f"{ref}^{{commit}}") == git("rev-parse", "HEAD"),
+    tag_commit = git("rev-parse", f"{ref}^{{commit}}")
+    require(recovery_tag or tag_commit == git("rev-parse", "HEAD"),
             "Checked-out commit differs from the Forgejo tag")
+    if reuse:
+        body = release.get("body") or ""
+        marker = re.search(r"^<!-- release-tag-object: ([0-9a-f]+) -->$", body, re.MULTILINE)
+        require(marker and marker[1] in (tag_object, tag_commit),
+                "Published Forgejo assets refer to a different or unrecorded tag")
     with tempfile.TemporaryDirectory(prefix="ddns-release-") as directory:
         work = Path(directory)
         home = work / "gpg"
@@ -330,7 +341,8 @@ def main():
             key.verify(source, archives, files)
             metadata = {
                 "tag_name": tag, "name": (release or {}).get("name") or tag,
-                "body": release_body(tag, tag_object, release), "draft": False, "prerelease": False,
+                "body": release["body"] if reuse else release_body(tag, tag_object, release),
+                "draft": False, "prerelease": False,
             }
             if release and release["draft"]:
                 if release.get("body") != metadata["body"]:
